@@ -1,15 +1,18 @@
 """
 fism_obs.py - adjust a LASP FISM2 flare file with observed solar irradiances.
 
-    python fism_obs.py FISM_60sec_2024135_v02_01.nc --start 16:51 --end 17:02
+    python fism_obs.py FISM_60sec_2024135_v02_01.nc --start 16:51 --end 17:02     # one FISM file
+    python fism_obs.py --search                                                    # find flares, pick, run
 
 Input : a LASP FISM2 flare_hr_data file (60 s, 0.1 nm, 0-190 nm, netCDF) and the GOES flare start/end (UT).
+        Or --search: asks for two dates, lists the GOES flares between them (X-class and above by default),
+        and lets you pick some or all. It then downloads the FISM2 files and runs the adjustment for each flare day.
 Output: output/<same file name> - same format and variables; only 'irradiance' and 'uncertainty' change.
 
 Observations used (downloaded automatically, kept in data/):
-    GOES-16/18 XRS-A, XRS-B  L2 1-min science (NOAA NCEI)  0-0.8 nm
-    GOES-16/18 EUVS          L2 1-min science (NOAA NCEI)  7 lines, incl. Fe XV 28.4 nm
-    SDO/EVE MEGS-B           L2B spectra (LASP)            33-107 nm
+    GOES-16/17/18/19 XRS-A, XRS-B  L2 1-min science (NOAA NCEI)  0-0.8 nm
+    GOES-16/17/18/19 EUVS          L2 1-min science (NOAA NCEI)  7 lines, incl. Fe XV 28.4 nm
+    SDO/EVE MEGS-B                 L2B spectra (LASP)            33-107 nm
 
 Method (see README):
     1. Each measured FISM bin gets a correction g = ln(observed / FISM), every minute.
@@ -23,7 +26,7 @@ Method (see README):
        Corrections below 1% are dropped there, so those bins stay exactly FISM.
     5. Uncertainty: instrument accuracy where measured, FISM's own plus 30% where not, blended in between.
 """
-import argparse, datetime, os, re, shutil, time, urllib.error, urllib.request, warnings
+import argparse, datetime, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request, warnings
 import numpy as np
 import netCDF4
 from astropy.io import fits
@@ -36,15 +39,20 @@ MODEL_ERR = 0.30                          # FISM error assumed where nothing is 
 MEGSB_MIN_COVERAGE = 0.5                  # use a MEGS-B bin if it has data for half the minutes MEGS-B observed
 MEGSB_LEAD_MIN = 30                       # MEGS-B starts/stops during the day: fade its correction over 30 min
 MEGSB_WARN_COVERAGE = 1.0                 # warn if MEGS-B covers less than this fraction of the flare (start-end)
-VERSION = '1.1.0'
-GOES_SATS = [16, 18]                      # first = primary, the others fill its gaps
-XRS_RESPONSIVITY = {16: 'xrs_fm1_responsivity_renormalized.txt', 18: 'xrs_fm3_responsivity_renormalized.txt'}
+SEARCH_MIN_CLASS = 'X1'                   # --search lists flares of this GOES class and above
+VERSION = '1.2.0'
+GOES_SATS = [16, 18, 17]                  # first available = primary, the others fill its gaps
+GOES_SATS_FROM_20250407 = [19, 18]        # GOES-19 replaced GOES-16 as GOES-East on 7 April 2025
+XRS_RESPONSIVITY = {16: 'xrs_fm1_responsivity_renormalized.txt', 17: 'xrs_fm2_responsivity_renormalized.txt',
+                    18: 'xrs_fm3_responsivity_renormalized.txt', 19: 'xrs_fm4_responsivity_renormalized.txt'}
 EUVS_LINES = {'irr_256': 0.041, 'irr_284': 0.168, 'irr_304': 0.013, 'irr_1175': 0.011,   # line: cross-calibration
               'irr_1216': 0.004, 'irr_1335': 0.006, 'irr_1405': 0.007}                  # accuracy (Thiemann+ 2019)
 ACC_XRS, ACC_EUVS, ACC_MEGSB = 0.10, 0.10, 0.15   # absolute accuracy (XRS and MEGS-B values are assumed)
 
 NCEI = 'https://data.ngdc.noaa.gov/platforms/solar-space-observing-satellites/goes/goes{sat}/l2/data/{product}/{y}/{m}/'
 LASP = 'https://lasp.colorado.edu/eve/data_access/eve_data/products/level2b/{y}/{doy}/'
+FLSUM = 'https://data.ngdc.noaa.gov/platforms/solar-space-observing-satellites/goes/goes{sat}/l2/data/xrsf-l2-flsum_science/'
+FISM_DIR = 'https://lasp.colorado.edu/eve/data_access/evewebdata/fism/flare_hr_data/netcdf/{y}/'
 HERE = os.path.dirname(os.path.abspath(__file__))
 warnings.filterwarnings('ignore', category=RuntimeWarning)       # NaN gaps in the observations are expected
 
@@ -68,14 +76,126 @@ def get(url):
     raise RuntimeError('download failed: ' + url)
 
 
-# =========================================================================================== 1. read FISM file
+# =========================================================================================== 0. options
 ap = argparse.ArgumentParser(description='Adjust a FISM2 flare file with GOES-R and SDO/EVE observations.')
-ap.add_argument('fism_file', help='LASP FISM2 flare_hr_data netCDF file')
-ap.add_argument('--start', required=True, help='GOES flare start, UT HH:MM')
-ap.add_argument('--end', required=True, help='GOES flare end, UT HH:MM')
-ap.add_argument('--data', default='data', help='folder for downloaded observations (default: data)')
-ap.add_argument('--out', default='output', help='folder for the new FISM file (default: output)')
+ap.add_argument('fism_file', nargs='?', help='LASP FISM2 flare_hr_data netCDF file')
+ap.add_argument('--start', help='GOES flare start, UT HH:MM')
+ap.add_argument('--end', help='GOES flare end, UT HH:MM')
+ap.add_argument('--data', default='data', help='folder for downloaded files (default: data)')
+ap.add_argument('--out', default='output', help='folder for the new FISM files (default: output)')
+ap.add_argument('--search', action='store_true', help='find flares between two dates, pick some or all, adjust them')
+ap.add_argument('--from', dest='date_from', help='search: first date, YYYY-MM-DD (asked if not given)')
+ap.add_argument('--to', dest='date_to', help='search: last date, YYYY-MM-DD (asked if not given)')
+ap.add_argument('--min-class', default=SEARCH_MIN_CLASS, help=f'search: smallest class listed (default {SEARCH_MIN_CLASS})')
+ap.add_argument('--pick', help="search: flares to run without asking: all, none, or numbers such as 1,3-5")
 args = ap.parse_args()
+if not args.search and not (args.fism_file and args.start and args.end):
+    ap.error('give a FISM file with --start and --end, or use --search')
+
+# =========================================================================================== 0b. flare search
+# GOES flares between two dates, from the GOES-R XRS flare summaries (NOAA NCEI): GOES-16 first, then GOES-19,
+# GOES-18, GOES-17 for flares the others missed. Classes are on the GOES-R scale (no 0.7 factor). The chosen flares
+# are grouped by UT day: one FISM file per day, with one window from the first flare's start to the last one's end.
+# This script is then run once per day.
+if args.search:
+    d_from = args.date_from or input('First date (YYYY-MM-DD): ').strip()
+    d_to = args.date_to or input('Last date  (YYYY-MM-DD): ').strip()
+    t_from = datetime.datetime.fromisoformat(d_from)
+    t_to = datetime.datetime.fromisoformat(d_to) + datetime.timedelta(days=1)
+    to_flux = lambda c: {'A': 1e-8, 'B': 1e-7, 'C': 1e-6, 'M': 1e-5, 'X': 1e-4}[c[0].upper()] * float(c[1:] or 1)
+    epoch = datetime.datetime(2000, 1, 1, 12)                          # GOES-R time: seconds since this
+    os.makedirs(args.data, exist_ok=True)
+    flares = []
+    for sat in [16, 19, 18, 17]:
+        pattern = rf'sci_xrsf-l2-flsum_g{sat}_s(\d+)_e(\d+)_v[\d-]+\.nc'
+        listing = get(FLSUM.format(sat=sat))
+        names = sorted(set(m.group(0) for m in re.finditer(pattern, listing.decode('utf-8', 'ignore')))) if listing else []
+        if not names:
+            continue
+        s_, e_ = re.fullmatch(pattern, names[-1]).groups()               # catalogue start and end dates
+        if s_ > t_to.strftime('%Y%m%d') or e_ < t_from.strftime('%Y%m%d'):
+            continue
+        path = os.path.join(args.data, names[-1])
+        if not os.path.exists(path):
+            print('  downloading', names[-1])
+            with open(path + '.part', 'wb') as f:
+                f.write(get(FLSUM.format(sat=sat) + names[-1]))
+            os.replace(path + '.part', path)
+        with netCDF4.Dataset(path) as d:
+            d.set_auto_mask(False)
+            ft, status, cls, fid = d['time'][:], d['status'][:], d['flare_class'][:], d['flare_id'][:]
+        rows = np.where((ft >= (t_from - epoch).total_seconds() - 86400) & (ft <= (t_to - epoch).total_seconds() + 86400))[0]
+        events = {}
+        for i in rows:
+            e = events.setdefault(int(fid[i]), {})
+            key = str(status[i]).strip()
+            if key == 'EVENT_PEAK' or key not in e:                      # first start/end, last peak update
+                e[key] = (epoch + datetime.timedelta(seconds=float(ft[i])), str(cls[i]).strip())
+        for e in events.values():
+            if 'EVENT_PEAK' not in e:
+                continue
+            peak, c = e['EVENT_PEAK']
+            if not c or not (t_from <= peak < t_to) or to_flux(c) < to_flux(args.min_class):
+                continue
+            if any(abs((peak - f['peak']).total_seconds()) < 600 for f in flares):   # already listed by another GOES
+                continue
+            start = e.get('EVENT_START', (peak, ''))[0]
+            end = e.get('EVENT_END', (peak + datetime.timedelta(minutes=30), ''))[0]
+            flares.append(dict(start=start, peak=peak, end=end, cls=c, sat=sat))
+    flares.sort(key=lambda f: f['peak'])
+    if not flares:
+        sys.exit(f'No flares of class {args.min_class} or above between {d_from} and {d_to}.')
+    print(f'\nFlares of class {args.min_class} and above, {d_from} to {d_to} (GOES-R scale, times UT):')
+    print('    #  date        start  peak   end    class   catalogue')
+    for n, f in enumerate(flares, 1):
+        print(f"  {n:3d}  {f['peak']:%Y-%m-%d}  {f['start']:%H:%M}  {f['peak']:%H:%M}  {f['end']:%H:%M}  {f['cls']:7s} GOES-{f['sat']}")
+    pick = (args.pick or input('\nFlares to run, e.g. 1,3-5 or all (Enter = all, none = stop): ').strip() or 'all').lower()
+    chosen = set()
+    for part in pick.replace(' ', '').split(','):
+        if part == 'none':
+            sys.exit(0)
+        elif part == 'all':
+            chosen |= set(range(1, len(flares) + 1))
+        elif '-' in part:
+            a, b = map(int, part.split('-'))
+            chosen |= set(range(a, b + 1))
+        elif part:
+            chosen.add(int(part))
+    chosen = [flares[n - 1] for n in sorted(chosen) if 1 <= n <= len(flares)]
+
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, f'flares_{d_from}_{d_to}.csv'), 'w') as f:      # list of what was run
+        f.write('date,start,peak,end,class_goes_r,catalogue\n')
+        for x in chosen:
+            f.write(f"{x['peak']:%Y-%m-%d},{x['start']:%H:%M},{x['peak']:%H:%M},{x['end']:%H:%M},{x['cls']},GOES-{x['sat']}\n")
+    days = {}
+    for x in chosen:
+        dd = days.setdefault(x['start'].date(), dict(start=x['start'], end=x['end'], cls=[]))
+        dd['start'], dd['end'] = min(dd['start'], x['start']), max(dd['end'], x['end'])
+        dd['cls'].append(x['cls'])
+    for day_, dd in sorted(days.items()):
+        print(f"\n=== {day_} ({' + '.join(dd['cls'])}) ===")
+        pattern = rf'FISM_60sec_{day_:%Y%j}_v\d+_\d+\.nc'
+        have = sorted(f for f in os.listdir(args.data) if re.fullmatch(pattern, f))
+        if not have:
+            listing = get(FISM_DIR.format(y=day_.year))
+            names = sorted(set(re.findall(pattern, listing.decode('utf-8', 'ignore')))) if listing else []
+            if not names:
+                print('  no FISM2 file for this day at LASP - skipped')
+                continue
+            print('  downloading', names[-1])
+            with open(os.path.join(args.data, names[-1] + '.part'), 'wb') as f:
+                f.write(get(FISM_DIR.format(y=day_.year) + names[-1]))
+            os.replace(os.path.join(args.data, names[-1] + '.part'), os.path.join(args.data, names[-1]))
+            have = [names[-1]]
+        end = dd['end'] if dd['end'].date() == day_ else datetime.datetime.combine(day_, datetime.time(23, 59))
+        if end != dd['end']:
+            print('  the flare ends after midnight; this file only covers the day it starts (window to 23:59)')
+        subprocess.run([sys.executable, os.path.abspath(__file__), os.path.join(args.data, have[-1]),
+                        '--start', f"{dd['start']:%H:%M}", '--end', f'{end:%H:%M}', '--data', args.data, '--out', args.out])
+    sys.exit(0)
+
+# =========================================================================================== 1. read FISM file
 
 with netCDF4.Dataset(args.fism_file) as d:
     d.set_auto_mask(False)
@@ -89,6 +209,8 @@ nt, nw = E.shape
 dl = 0.1                                         # nm, bin width
 day = datetime.datetime.strptime(ydoy, '%Y%j')
 date, y, m, doy = day.strftime('%Y%m%d'), ydoy[:4], day.strftime('%m'), ydoy[4:]
+if date >= '20250407':
+    GOES_SATS = GOES_SATS_FROM_20250407
 print(f'fism_obs {VERSION}: FISM2 {day:%Y-%m-%d}, flare {args.start}-{args.end} UT')
 
 # flare window weight W: 1 inside the window, cos^2 taper, 0 outside
@@ -116,7 +238,8 @@ for key, folder, pattern in wanted:
         listing = get(folder)
         names = sorted(set(re.findall(pattern, listing.decode('utf-8', 'ignore')))) if listing else []
         if not names:
-            print(f'  no {key[0]} data for GOES-{key[1]}' if key[1] else '  no MEGS-B data for this day')
+            if not key[1]:
+                print('  no EVE MEGS-B data for this day')
             continue
         print('  downloading', names[-1])
         body = get(folder + names[-1])
