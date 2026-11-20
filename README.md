@@ -41,7 +41,28 @@ Only `irradiance` and `uncertainty` change. Variables, attributes, grids and com
   plus noise). Where nothing is measured, it is FISM2's own uncertainty plus 30%. Between the two it is blended. It is
   larger than LASP's on purpose, because FISM2 differs from the observations by that much.
 
+- **EVE MEGS-B part-time:** before about 2018, MEGS-B only observed in flare campaigns, which start after a flare
+  has begun. The script handles this automatically:
+  - A MEGS-B bin is used if it has data for at least half the minutes MEGS-B observed that day.
+  - Next to its first and last observations, the MEGS-B correction fades in and out over 30 minutes. The fade uses
+    the smaller of the observed ratio and the change to the observed level, and none if they disagree, so it never
+    creates false dips or early rises.
+  - Further away, 33–107 nm stays FISM2.
+
 All settings are at the top of `fism_obs.py`.
+
+## Warnings
+
+If EVE MEGS-B misses any part of the flare (start to end), or has no data that day, the script still writes the file
+as above. It also:
+
+- prints `WARNING: ...` with the coverage (for example "covers 70% of the flare"), the times MEGS-B observed, and
+  whether the highest XRS-B peak is covered;
+- writes the same text to `output/<file>_WARNING.txt`, next to the FISM file.
+
+Minutes without MEGS-B keep FISM2's 33–107 nm, including its known single-bin spikes (e.g. 67.05 nm), so check the
+warning before using those minutes. To warn only below some coverage, for example half the flare, set
+`MEGSB_WARN_COVERAGE = 0.5`.
 
 ## Limits
 
@@ -49,9 +70,17 @@ All settings are at the top of `fism_obs.py`.
   Only MEGS-B is spectrally resolved.
 - **No observations at 6–22 nm and 150–190 nm,** so those ranges stay FISM2.
 - **Assumed accuracies:** the XRS and MEGS-B values are assumptions. The EUVS values are from Thiemann et al. (2019).
+- **One flare window per file:** for two flares on one day, give the first flare's start and the last flare's end.
 - **GOES-R era only (2017 onwards).** After April 2025, add GOES-19 to `GOES_SATS` together with its XRS responsivity
   file. If a day has no MEGS-B spectra, the script runs with GOES only.
 - **One UT day per file:** a flare window that crosses midnight is not handled.
+
+## Versions
+
+- **1.1.0:** handles part-time EVE MEGS-B coverage (as on 6, 7 and 10 Sep 2017) and warns when the flare is not fully
+  covered. The 6 and 11 May 2024 files are unchanged. 14 May 2024 changes by under 1%, because MEGS-B has gaps late
+  that day.
+- **1.0.0:** first version.
 
 ## Adding an instrument
 

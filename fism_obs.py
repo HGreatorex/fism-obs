@@ -16,6 +16,9 @@ Method (see README):
     2. Short gaps in the observations are bridged by interpolating g in time.
     3. Inside the flare window [start - 1 h, end + 3 h] g follows the observations minute by minute. Outside it,
        each bin keeps its median correction. A 30-min taper joins the two.
+       If EVE MEGS-B observes only part of the day (before ~2018 it ran only in flare campaigns), its correction
+       fades in/out over 30 min next to its observations; further away 33-107 nm stays FISM. If MEGS-B misses any
+       part of the flare, a WARNING is printed and written to output/<file>_WARNING.txt.
     4. Unmeasured bins are blended from the nearest measured bins on either side, fading over ~1 nm.
        Corrections below 1% are dropped there, so those bins stay exactly FISM.
     5. Uncertainty: instrument accuracy where measured, FISM's own plus 30% where not, blended in between.
@@ -30,7 +33,10 @@ PRE_H, POST_H, TAPER_MIN = 1.0, 3.0, 30   # flare window: start - 1 h to end + 3
 ELL = 1.0                                 # nm: distance over which a correction fades into unmeasured bins
 INFER_MIN = 0.01                          # unmeasured bins: drop corrections smaller than 1%
 MODEL_ERR = 0.30                          # FISM error assumed where nothing is measured (relative, 1 sigma)
-MEGSB_MIN_COVERAGE = 0.5                  # use a MEGS-B bin only if it has data for at least half the day
+MEGSB_MIN_COVERAGE = 0.5                  # use a MEGS-B bin if it has data for half the minutes MEGS-B observed
+MEGSB_LEAD_MIN = 30                       # MEGS-B starts/stops during the day: fade its correction over 30 min
+MEGSB_WARN_COVERAGE = 1.0                 # warn if MEGS-B covers less than this fraction of the flare (start-end)
+VERSION = '1.1.0'
 GOES_SATS = [16, 18]                      # first = primary, the others fill its gaps
 XRS_RESPONSIVITY = {16: 'xrs_fm1_responsivity_renormalized.txt', 18: 'xrs_fm3_responsivity_renormalized.txt'}
 EUVS_LINES = {'irr_256': 0.041, 'irr_284': 0.168, 'irr_304': 0.013, 'irr_1175': 0.011,   # line: cross-calibration
@@ -83,11 +89,13 @@ nt, nw = E.shape
 dl = 0.1                                         # nm, bin width
 day = datetime.datetime.strptime(ydoy, '%Y%j')
 date, y, m, doy = day.strftime('%Y%m%d'), ydoy[:4], day.strftime('%m'), ydoy[4:]
-print(f'FISM2 {day:%Y-%m-%d}, flare {args.start}-{args.end} UT')
+print(f'fism_obs {VERSION}: FISM2 {day:%Y-%m-%d}, flare {args.start}-{args.end} UT')
 
 # flare window weight W: 1 inside the window, cos^2 taper, 0 outside
-t0 = int(args.start[:2]) * 3600 + int(args.start[3:5]) * 60 - PRE_H * 3600
-t1 = int(args.end[:2]) * 3600 + int(args.end[3:5]) * 60 + POST_H * 3600
+flare_start = int(args.start[:2]) * 3600 + int(args.start[3:5]) * 60
+flare_end = int(args.end[:2]) * 3600 + int(args.end[3:5]) * 60
+in_flare = (utc >= flare_start) & (utc <= flare_end)
+t0, t1 = flare_start - PRE_H * 3600, flare_end + POST_H * 3600
 dist = np.maximum(t0 - utc, 0) + np.maximum(utc - t1, 0)             # seconds outside the window
 W = np.where(dist < TAPER_MIN * 60, 0.5 * (1 + np.cos(np.pi * dist / (TAPER_MIN * 60))), 0.0)
 
@@ -216,6 +224,7 @@ for n, k in enumerate(EUVS_LINES):
 
 # --- MEGS-B: EVE spectra (0.02 nm) averaged into the 0.1 nm FISM bins; one ratio per bin
 megsb = np.zeros(nw, bool)
+R = np.full((nt, nw), np.nan)                                           # MEGS-B irradiance on the FISM grid
 if ('megsb', 0) in files:
     with fits.open(files[('megsb', 0)]) as f:
         ewl = np.asarray(f['SPECTRUMMETA'].data['WAVELENGTH'], float)
@@ -231,10 +240,12 @@ if ('megsb', 0) in files:
         if k < 0 or k >= nw or sub.sum() != 5:
             continue
         good = np.isfinite(spec[:, sub]).sum(1) >= 4                       # at least 4 of the 5 EVE bins
-        if good.mean() < MEGSB_MIN_COVERAGE:
-            continue
-        g[good, k] = np.log(np.nanmean(spec[good][:, sub], 1) / E[good, k])
-        megsb[k] = True
+        R[good, k] = np.nanmean(spec[good][:, sub], 1)
+    on = np.isfinite(R).any(1)                                              # minutes MEGS-B observed
+    if on.any():
+        megsb = np.isfinite(R[on]).mean(0) >= MEGSB_MIN_COVERAGE
+    R[:, ~megsb] = np.nan
+    g[:, megsb] = np.log(R[:, megsb] / E[:, megsb])
     dg = np.diff(g[:, megsb], axis=0)
     noise = 1.4826 * np.nanmedian(np.abs(dg - np.nanmedian(dg, 0)), 0) / np.sqrt(2)   # minute-to-minute scatter
     acc2[megsb] = ACC_MEGSB ** 2 + noise ** 2
@@ -244,10 +255,51 @@ measured = np.isfinite(g).sum(0) >= 2
 t = np.arange(nt)
 for j in np.where(measured)[0]:
     ok = np.isfinite(g[:, j])
-    g[~ok, j] = np.interp(t[~ok], t[ok], g[ok, j])
+    fill = ~ok if not megsb[j] else ~ok & (t > t[ok][0]) & (t < t[ok][-1])   # MEGS-B: only between observations
+    g[fill, j] = np.interp(t[fill], t[ok], g[ok, j])
 outside = W == 0
-baseline = np.median(g[outside][:, measured], 0) if outside.any() else np.zeros(measured.sum())
+baseline = np.nan_to_num(np.nanmedian(g[outside][:, measured], 0)) if outside.any() else np.zeros(measured.sum())
+
+# MEGS-B observing only part of the day: next to its first (last) observation, fade its correction in (out) over
+# MEGSB_LEAD_MIN minutes. The fade uses the smaller of (a) the observed obs/FISM ratio and (b) the change that takes
+# FISM to the observed level, and nothing if they disagree in sign. So it never moves FISM further than either
+# supports (no false dips where FISM spikes, no early rise where lines brighten). Further away: plain FISM.
+cover = np.ones((nt, nw))                     # how much each cell rests on its observation (used for uncertainty)
+for j in np.where(megsb & measured)[0]:
+    ok = np.where(np.isfinite(g[:, j]))[0]
+    cover[:, j] = 0.0
+    cover[ok[0]:ok[-1] + 1, j] = 1.0
+    for edge, side in ((ok[0], -1), (ok[-1], 1)):
+        k = slice(edge, edge + 3) if side < 0 else slice(edge - 2, edge + 1)
+        level, ratio = np.nanmedian(R[k, j]), np.nanmedian(g[k, j])
+        for d in range(1, MEGSB_LEAD_MIN + 1):
+            tt = edge + side * d
+            if tt < 0 or tt >= nt:
+                break
+            to_level = np.log(level / E[tt, j])
+            y = np.sign(ratio) * min(abs(ratio), abs(to_level)) if np.sign(ratio) == np.sign(to_level) else 0.0
+            w = 0.5 * (1 + np.cos(np.pi * d / MEGSB_LEAD_MIN))
+            g[tt, j], cover[tt, j] = w * y, w
+g[:, measured] = np.nan_to_num(g[:, measured])                         # no observation: plain FISM
 g[:, measured] = W[:, None] * g[:, measured] + (1 - W[:, None]) * baseline
+
+# does MEGS-B cover the flare? If not fully: same handling as above, plus a warning
+warnings_out = []
+hhmm = lambda i: f'{i // 60:02d}:{i % 60:02d}'
+megsb_on = np.isfinite(R[:, megsb]).any(1) if megsb.any() else np.zeros(nt, bool)
+coverage = megsb_on[in_flare].mean()
+peak = np.where(in_flare)[0][np.nanargmax(np.where(in_flare, obs['xrsb'], np.nan)[in_flare])]
+if not megsb.any():
+    warnings_out.append('No EVE MEGS-B data for this day: 33-107 nm is FISM, only nudged next to the GOES lines.')
+elif coverage < MEGSB_WARN_COVERAGE:
+    on_w = megsb_on & (W > 0)
+    edges = np.flatnonzero(np.diff(np.r_[0, on_w.astype(int), 0]))
+    spans = ', '.join(f'{hhmm(a)}-{hhmm(b - 1)}' for a, b in zip(edges[::2], edges[1::2])) or 'never'
+    warnings_out.append(
+        f'EVE MEGS-B covers {coverage:.0%} of the flare ({args.start}-{args.end} UT). Within the flare window it '
+        f'observes {spans} UT. The highest XRS-B peak ({hhmm(peak)} UT) is {"" if megsb_on[peak] else "NOT "}covered. '
+        f'Where MEGS-B is missing, 33-107 nm is FISM, fading to the MEGS-B correction over {MEGSB_LEAD_MIN} min next '
+        f'to its observations. FISM artefacts in 33-107 nm (e.g. the 67.05 nm spike) remain in those minutes.')
 
 # =========================================================================================== 6. unmeasured bins
 # Blend of the nearest measured bins on each side; the weights fall off with distance (scale ELL). Next to a
@@ -276,7 +328,8 @@ g[small] = 0.0                                                     # these bins 
 # =========================================================================================== 7. new irradiance and uncertainty
 E1 = (E * np.exp(g)).astype(np.float32)
 fism_var = np.log1p(np.clip(U0.astype(float), 0, 50)) ** 2 + MODEL_ERR ** 2
-U1 = np.sqrt(closeness * near_acc2 + (1 - closeness) * fism_var).astype(np.float32)
+c = np.where(measured[None, :], cover, closeness[None, :])              # 1 = observed ... 0 = FISM only
+U1 = np.sqrt(c * near_acc2 + (1 - c) * fism_var).astype(np.float32)
 
 # =========================================================================================== 8. write and check
 os.makedirs(args.out, exist_ok=True)
@@ -290,6 +343,16 @@ with netCDF4.Dataset(out) as d:
     assert np.array_equal(d['irradiance'][:], E1) and np.array_equal(d['uncertainty'][:], U1)
 assert np.isfinite(E1).all() and (E1 > 0).all() and np.isfinite(U1).all() and (U1 > 0).all()
 assert np.array_equal(E1[g == 0], E0[g == 0])
+
+warn_file = os.path.splitext(out)[0] + '_WARNING.txt'
+if os.path.exists(warn_file):
+    os.remove(warn_file)
+if warnings_out:
+    with open(warn_file, 'w') as f:
+        f.write(f'fism_obs {VERSION}  {os.path.basename(out)}  flare {args.start}-{args.end} UT\n\n')
+        f.write('\n\n'.join(warnings_out) + '\n')
+    for w_ in warnings_out:
+        print('  WARNING:', w_)
 
 inferred = ~measured[None, :] & (g != 0)
 fe15 = (wl > 28.3) & (wl < 28.5)
